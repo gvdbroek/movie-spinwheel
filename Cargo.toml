@@ -1,0 +1,18 @@
+[package]
+name = "spinwheel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = { version = "0.12", default-features = false }
+# No TLS on purpose: Radarr is reached over the LAN / docker network.
+ureq = { version = "3", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

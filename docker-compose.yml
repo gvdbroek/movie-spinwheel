@@ -1,0 +1,16 @@
+services:
+  spinwheel:
+    build: .
+    image: ${SPINWHEEL_IMAGE:-spinwheel}
+    container_name: spinwheel
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    env_file: .env
+    volumes: ["data:/data"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 48m
+    logging: { driver: json-file, options: { max-size: 1m, max-file: "1" } }
+volumes:
+  data:

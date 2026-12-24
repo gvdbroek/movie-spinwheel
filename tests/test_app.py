@@ -23,7 +23,7 @@ class AppTest(unittest.TestCase):
         self.base = f"http://127.0.0.1:{port}"
         arr = f"http://127.0.0.1:{self.arr.server_port}"
         self.proc = subprocess.Popen([os.environ["SPINWHEEL"]], stdout=subprocess.PIPE, env={
-            "PORT": str(port), "DATA_DIR": self.dir.name, "ADMIN_PASSWORD": "pw", "AUTO_APPROVE": self.auto,
+            "PORT": str(port), "DATA_DIR": self.dir.name, "AUTO_APPROVE": self.auto,
             "RADARR_URL": arr, "RADARR_API_KEY": "test", "RADARR_QUALITY_PROFILE": "hd-1080p",
             "SONARR_URL": arr, "SONARR_API_KEY": "test"})
         self.proc.stdout.readline()
@@ -38,21 +38,62 @@ class AppTest(unittest.TestCase):
         self.arr.server_close()
         self.dir.cleanup()
 
-    def call(self, path, body=None, expect=200, ctype="application/json", pw=""):
+    def call(self, path, body=None, expect=200, ctype="application/json", key=""):
         req = Request(self.base + path, None if body is None else json.dumps(body).encode(),
-                      {"Content-Type": ctype, "X-Admin-Password": pw})
+                      {"Content-Type": ctype, "Cookie": f"a=b; spinwheel_owner={key}"})
         try:
             res = urlopen(req, timeout=20)
         except HTTPError as e:
             res = e
         with res:
             raw = res.read()
+            self.cookie = res.headers.get("Set-Cookie") or ""
             self.assertEqual(res.status, expect, raw)
         return json.loads(raw) if raw else None
 
     def add(self, *ids):
         for i in ids:
             self.call("/api/picks/add", {"tmdb": 1000 + i})
+
+    def claim(self):
+        self.assertEqual(self.call("/api/owner/claim", {})["owner"], "me")
+        self.assertIn("HttpOnly", self.cookie)
+        return self.cookie.split(";")[0].split("=")[1]
+
+    def owner(self, key=""):
+        s = self.call("/api/state", key=key)
+        if key:
+            self.assertNotIn(key, json.dumps(s))
+        return s["owner"]
+
+    def test_ownership(self):
+        self.assertEqual(self.owner(), "never")
+        self.call("/api/owner/release", {}, 403)  # an empty key never counts as the owner
+        key = self.claim()
+        self.call("/api/owner/claim", {}, 409)
+        self.call("/api/owner/release", {}, 403, key="no")
+        self.stop()
+        self.start()
+        self.assertEqual((self.owner(key), self.owner("no"), self.owner()), ("me", "other", "other"))
+        self.call("/api/owner/release", {}, key=key)
+        self.assertEqual(self.owner(key), "open")
+        self.assertNotEqual(self.claim(), key)
+        self.assertEqual(self.owner(key), "other")
+
+    def test_reset_owner(self):
+        key = self.claim()
+        self.stop()
+        subprocess.run([os.environ["SPINWHEEL"], "reset-owner"], env={"DATA_DIR": self.dir.name},
+                       check=True, stdout=subprocess.DEVNULL)
+        self.start()
+        self.assertEqual(self.owner(key), "open")
+
+    def test_data_from_before_ownership_still_loads(self):
+        self.stop()
+        with open(self.dir.name + "/spinwheel.json", "w") as f:
+            json.dump({"last_id": 3, "picks": [], "requests": [], "spin": None}, f)
+        self.start()
+        self.assertEqual(self.owner(), "never")
 
     def test_catalog(self):
         r = self.call("/api/movies")
@@ -103,8 +144,9 @@ class AppTest(unittest.TestCase):
         self.assertEqual((r["status"], r["by"]), ("pending", "Sam"))
         self.call("/api/requests/add", {"kind": "movie", "ext": 5001}, 409)
         self.assertEqual(self.arr.added, [])
-        self.call("/api/requests/decide", {"id": r["id"], "action": "approve"}, 403, pw="no")
-        s = self.call("/api/requests/decide", {"id": r["id"], "action": "approve"}, pw="pw")
+        self.call("/api/requests/decide", {"id": r["id"], "action": "approve"}, 403, key="no")
+        key = self.claim()
+        s = self.call("/api/requests/decide", {"id": r["id"], "action": "approve"}, key=key)
         self.assertEqual(s["requests"][0]["status"], "approved")
         path, body = self.arr.added[0]
         self.assertEqual((path, body["qualityProfileId"], body["rootFolderPath"], body["monitored"]),
@@ -112,7 +154,7 @@ class AppTest(unittest.TestCase):
 
     def test_request_show(self):
         r = self.call("/api/requests/add", {"kind": "show", "ext": 77})["requests"][0]
-        self.call("/api/requests/decide", {"id": r["id"], "action": "approve"}, pw="pw")
+        self.call("/api/requests/decide", {"id": r["id"], "action": "approve"}, key=self.claim())
         self.assertEqual(self.arr.added[0][0], "/series")
 
     def test_cross_site_posts_are_refused(self):

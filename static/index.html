@@ -62,20 +62,13 @@
   <section>
     <div class="bar">
       <h2>Requests</h2>
-      <button id="admin" class="quiet" hidden>Admin</button>
+      <button id="owner" class="quiet" hidden></button>
     </div>
     <p id="requests-empty" class="note">No requests yet.</p>
     <ul id="requests" class="rows"></ul>
   </section>
 </main>
 
-<dialog id="login">
-  <form method="dialog">
-    <label>Admin password <input id="password" type="password" autocomplete="current-password"></label>
-    <button value="ok">Continue</button>
-    <button value="cancel" class="quiet" formnovalidate>Cancel</button>
-  </form>
-</dialog>
 <div id="toast" role="status" hidden></div>
 <script src="app.js"></script>
 </body>

@@ -7,7 +7,6 @@ const COLORS = [['#d8452e', '#fff'], ['#f2b134', '#2b1020'], ['#1f7f7a', '#fff']
 let state = null;
 let seenSpin = null;   // id of the last spin shown; null until the first load
 let animating = false;
-let password = sessionStorage.getItem('admin') || '';
 
 // ---- helpers ----
 function el(tag, props = {}, ...kids) {
@@ -26,12 +25,12 @@ function toast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4500);
 }
-async function api(path, body, headers = {}) {
+async function api(path, body) {
   let res;
   try {
     res = await fetch('api/' + path, body && {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
   } catch {
@@ -39,7 +38,7 @@ async function api(path, body, headers = {}) {
   }
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error || 'Something went wrong.'), { status: res.status });
+  if (!res.ok) throw new Error(data.error || 'Something went wrong.');
   return data;
 }
 // Runs a button's action with the button disabled, and shows any error.
@@ -193,24 +192,18 @@ function renderFound() {
   }));
 }
 function renderRequests() {
-  $('admin').hidden = !state.admin;
-  $('admin').textContent = password ? 'Leave admin' : 'Admin';
+  const mine = state.owner === 'me';
+  $('owner').hidden = !mine && state.owner !== 'open';
+  $('owner').textContent = mine ? 'Give up ownership' : 'Become the owner';
   $('kind').hidden = !state.shows;
   $('requests-empty').hidden = state.requests.length > 0;
   $('requests').replaceChildren(...state.requests.slice().reverse().map(r => {
     const decide = (text, action, quiet) => {
       const b = el('button', { textContent: text, className: quiet ? 'quiet' : '' });
-      b.onclick = () => act(b, async () => {
-        try {
-          apply(await api('requests/decide', { id: r.id, action }, { 'X-Admin-Password': password }));
-        } catch (e) {
-          if (e.status === 403) setPassword('');
-          throw e;
-        }
-      });
+      b.onclick = () => act(b, async () => apply(await api('requests/decide', { id: r.id, action })));
       return b;
     };
-    const buttons = !password ? [] : r.status === 'pending'
+    const buttons = !mine ? [] : r.status === 'pending'
       ? [decide('Approve', 'approve'), decide('Decline', 'decline', true)] : [decide('Clear', 'remove', true)];
     const info = [r.kind === 'show' ? 'Show' : 'Movie', r.year || null, r.by ? `asked by ${r.by}` : null];
     return el('li', {}, poster(r.poster),
@@ -218,10 +211,9 @@ function renderRequests() {
       el('div', { className: 'act' }, el('small', { textContent: STATUS[r.status] }), ...buttons));
   }));
 }
-function setPassword(p) {
-  password = p;
-  if (p) sessionStorage.setItem('admin', p); else sessionStorage.removeItem('admin');
-  renderRequests();
+async function claim() {
+  apply(await api('owner/claim', {}));
+  toast('This device is now the owner. You approve the requests.');
 }
 
 // ---- state ----
@@ -284,17 +276,20 @@ $('search').onsubmit = e => {
     renderFound();
   });
 };
-$('admin').onclick = () => {
-  if (password) return setPassword('');
-  $('password').value = '';
-  $('login').returnValue = '';
-  $('login').showModal();
-};
-$('login').onclose = () => { if ($('login').returnValue === 'ok' && $('password').value) setPassword($('password').value); };
+$('owner').onclick = () => act($('owner'), async () => {
+  if (state.owner !== 'me') return claim();
+  if (!confirm('Give up ownership? Anyone can then become the owner.')) return;
+  apply(await api('owner/release', {}));
+});
 $('name').value = localStorage.getItem('name') || '';
 document.onvisibilitychange = () => { if (!document.hidden) poll(); };
 window.onhashchange = route;
 window.onresize = () => { if (!animating) render(); };
 
 route();
-poll().then(() => loadCatalog()).then(poll);
+poll().then(async () => {
+  // The very first visitor becomes the owner. If two arrive at once, one simply doesn't.
+  if (state && state.owner === 'never') await claim().catch(() => {});
+  await loadCatalog();
+  poll();
+});

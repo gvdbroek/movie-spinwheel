@@ -61,14 +61,23 @@ pub struct Spin {
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)] // so files from older versions still load
 pub struct Data {
     pub last_id: u32,
     pub picks: Vec<Pick>,
     pub requests: Vec<Request>,
     pub spin: Option<Spin>,
+    /// Secret key held in the owner's browser cookie.
+    pub owner: Option<String>,
+    /// An owner has stepped down before, so the next one has to ask for it.
+    pub released: bool,
 }
 
 impl Data {
+    pub fn release(&mut self) {
+        self.owner = None;
+        self.released = true;
+    }
     pub fn next_id(&mut self) -> u32 {
         self.last_id += 1;
         self.last_id

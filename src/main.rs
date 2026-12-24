@@ -54,7 +54,6 @@ struct App {
     store: Store,
     radarr: Arr,
     sonarr: Option<Arr>,
-    admin: Option<String>,
     auto: bool,
     catalog: RwLock<Catalog>,
     /// Held while fetching the catalog, so concurrent visitors cause one fetch.
@@ -65,7 +64,10 @@ struct App {
 
 enum Reply {
     Json(Value),
-    Empty,
+    /// The shared state, or nothing if the browser already has this revision.
+    State(Option<u64>),
+    /// The state, plus the owner key for the browser that just became the owner.
+    Claimed(String),
     File(&'static str, &'static str),
 }
 
@@ -128,18 +130,26 @@ impl App {
         })
     }
 
-    fn state(&self, have: Option<u64>) -> Reply {
+    /// `None` means nothing changed since revision `have`.
+    fn state(&self, have: Option<u64>, key: &str) -> Option<Value> {
         self.store.read(|d, rev| {
             if have == Some(rev) {
-                return Reply::Empty;
+                return None;
             }
-            Reply::Json(json!({
+            // Never send `d.owner` itself: it is the key.
+            let owner = match &d.owner {
+                Some(k) if k == key => "me",
+                Some(_) => "other",
+                None if d.released => "open",
+                None => "never",
+            };
+            Some(json!({
                 "rev": rev,
                 "picks": d.picks,
                 "requests": d.requests,
                 "spin": d.spin,
                 "shows": self.sonarr.is_some(),
-                "admin": self.admin.is_some(),
+                "owner": owner,
                 "auto": self.auto,
             }))
         })
@@ -192,7 +202,7 @@ impl App {
             });
             Ok(())
         })?;
-        Ok(self.state(None))
+        Ok(Reply::State(None))
     }
 
     fn spin(&self) -> Res {
@@ -243,7 +253,7 @@ impl App {
                 });
                 Ok(())
             })?;
-            return Ok(self.state(None));
+            return Ok(Reply::State(None));
         }
     }
 
@@ -309,10 +319,10 @@ impl App {
             Ok(id)
         })?;
         if self.auto {
-            // On failure it simply stays pending, for the admin to retry.
+            // On failure it simply stays pending, for the owner to retry.
             let _ = self.approve(id);
         }
-        Ok(self.state(None))
+        Ok(Reply::State(None))
     }
 
     fn approve(&self, id: u32) -> Result<(), Fail> {
@@ -331,16 +341,23 @@ impl App {
         })
     }
 
-    fn check_admin(&self, given: &str) -> Result<(), Fail> {
-        let Some(want) = &self.admin else {
-            return fail(403, "No admin password is set on this server.");
-        };
-        let same = want.len() == given.len() && want.bytes().zip(given.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0;
-        if !same {
-            thread::sleep(Duration::from_secs(1));
-            return fail(403, "Wrong password.");
+    fn is_owner(&self, key: &str) -> bool {
+        !key.is_empty() && self.store.read(|d, _| d.owner.as_deref() == Some(key))
+    }
+
+    fn claim(&self, key: &str) -> Res {
+        if self.is_owner(key) {
+            return Ok(Reply::State(None));
         }
-        Ok(())
+        let new = format!("{:016x}{:016x}", random(), random());
+        self.store.update(|d| {
+            if d.owner.is_some() {
+                return fail(409, "Someone else is already the owner.");
+            }
+            d.owner = Some(new.clone());
+            Ok(())
+        })?;
+        Ok(Reply::Claimed(new))
     }
 }
 
@@ -391,6 +408,11 @@ fn header(req: &tiny_http::Request, name: &'static str) -> String {
     req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.to_string()).unwrap_or_default()
 }
 
+fn owner_key(req: &tiny_http::Request) -> String {
+    let cookies = header(req, "Cookie");
+    cookies.split(';').find_map(|c| c.trim().strip_prefix("spinwheel_owner=")).unwrap_or_default().to_string()
+}
+
 fn body<T: serde::de::DeserializeOwned>(req: &mut tiny_http::Request) -> Result<T, Fail> {
     // Insisting on JSON also stops other websites from posting here cross-origin.
     if !header(req, "Content-Type").starts_with("application/json") {
@@ -412,7 +434,7 @@ fn route(app: &App, req: &mut tiny_http::Request) -> Res {
         (Method::Get, "/") => Ok(Reply::File("text/html; charset=utf-8", include_str!("../static/index.html"))),
         (Method::Get, "/app.js") => Ok(Reply::File("text/javascript; charset=utf-8", include_str!("../static/app.js"))),
         (Method::Get, "/style.css") => Ok(Reply::File("text/css; charset=utf-8", include_str!("../static/style.css"))),
-        (Method::Get, "/api/state") => Ok(app.state(param(query, "rev").and_then(|r| r.parse().ok()))),
+        (Method::Get, "/api/state") => Ok(Reply::State(param(query, "rev").and_then(|r| r.parse().ok()))),
         (Method::Get, "/api/movies") => {
             let limit = param(query, "limit").and_then(|l| l.parse().ok()).unwrap_or(48).min(480);
             app.movies(&param(query, "q").unwrap_or_default(), limit, param(query, "refresh").is_some())
@@ -425,7 +447,7 @@ fn route(app: &App, req: &mut tiny_http::Request) -> Res {
                 d.picks.retain(|p| p.tmdb != tmdb);
                 Ok(())
             })?;
-            Ok(app.state(None))
+            Ok(Reply::State(None))
         }
         (Method::Post, "/api/spin") => {
             body::<Value>(req)?;
@@ -437,7 +459,9 @@ fn route(app: &App, req: &mut tiny_http::Request) -> Res {
         }
         (Method::Post, "/api/requests/decide") => {
             let b: DecideBody = body(req)?;
-            app.check_admin(&header(req, "X-Admin-Password"))?;
+            if !app.is_owner(&owner_key(req)) {
+                return fail(403, "Only the owner can do that.");
+            }
             match b.action.as_str() {
                 "approve" => app.approve(b.id)?,
                 "decline" => app.set_status(b.id, Status::Declined)?,
@@ -447,7 +471,23 @@ fn route(app: &App, req: &mut tiny_http::Request) -> Res {
                 })?,
                 _ => return fail(400, "Bad request."),
             }
-            Ok(app.state(None))
+            Ok(Reply::State(None))
+        }
+        (Method::Post, "/api/owner/claim") => {
+            body::<Value>(req)?;
+            app.claim(&owner_key(req))
+        }
+        (Method::Post, "/api/owner/release") => {
+            body::<Value>(req)?;
+            let key = owner_key(req);
+            app.store.update(|d| {
+                if key.is_empty() || d.owner.as_ref() != Some(&key) {
+                    return fail(403, "Only the owner can do that.");
+                }
+                d.release();
+                Ok(())
+            })?;
+            Ok(Reply::State(None))
         }
         _ => fail(404, "Not found."),
     }
@@ -456,13 +496,29 @@ fn route(app: &App, req: &mut tiny_http::Request) -> Res {
 fn serve(app: &App, server: &Server) {
     while let Ok(mut req) = server.recv() {
         let h = |k: &str, v: &str| Header::from_bytes(k, v).unwrap();
+        let mut cookie = None;
         let (code, ctype, cache, data) = match route(app, &mut req) {
             Ok(Reply::File(t, s)) => (200, t, "max-age=300", s.as_bytes().to_vec()),
             Ok(Reply::Json(v)) => (200, "application/json", "no-store", v.to_string().into_bytes()),
-            Ok(Reply::Empty) => (204, "application/json", "no-store", Vec::new()),
+            Ok(Reply::State(have)) => {
+                let key = owner_key(&req);
+                // Browsers cap cookies at 400 days, so renew it whenever the owner loads the page.
+                if have.is_none() && app.is_owner(&key) {
+                    cookie = Some(key.clone());
+                }
+                match app.state(have, &key) {
+                    Some(v) => (200, "application/json", "no-store", v.to_string().into_bytes()),
+                    None => (204, "application/json", "no-store", Vec::new()),
+                }
+            }
+            Ok(Reply::Claimed(key)) => {
+                let v = app.state(None, &key).unwrap_or_default();
+                cookie = Some(key);
+                (200, "application/json", "no-store", v.to_string().into_bytes())
+            }
             Err(Fail(c, m)) => (c, "application/json", "no-store", json!({ "error": m }).to_string().into_bytes()),
         };
-        let res = Response::from_data(data)
+        let mut res = Response::from_data(data)
             .with_status_code(code)
             .with_header(h("Content-Type", ctype))
             .with_header(h("Cache-Control", cache))
@@ -471,18 +527,32 @@ fn serve(app: &App, server: &Server) {
                 "Content-Security-Policy",
                 "default-src 'self'; img-src 'self' https: data:; frame-ancestors 'none'",
             ));
+        if let Some(key) = cookie {
+            let v = format!("spinwheel_owner={key}; Path=/; Max-Age=34560000; HttpOnly; SameSite=Strict");
+            res.add_header(h("Set-Cookie", &v));
+        }
         let _ = req.respond(res);
     }
 }
 
 fn run() -> Result<(), String> {
-    let radarr = Arr::from_env("Radarr")?.ok_or("RADARR_URL is not set")?;
     let dir = env("DATA_DIR").unwrap_or("/data".into());
+    let store = Store::open(std::path::Path::new(&dir).join("spinwheel.json"))?;
+    if std::env::args().nth(1).as_deref() == Some("reset-owner") {
+        store
+            .update(|d| {
+                d.release();
+                Ok(())
+            })
+            .map_err(|e| e.1)?;
+        println!("Done. Once the app is started again, anyone can become the owner on the request page.");
+        return Ok(());
+    }
+    let radarr = Arr::from_env("Radarr")?.ok_or("RADARR_URL is not set")?;
     let app = Arc::new(App {
-        store: Store::open(std::path::Path::new(&dir).join("spinwheel.json"))?,
+        store,
         radarr,
         sonarr: Arr::from_env("Sonarr")?,
-        admin: env("ADMIN_PASSWORD"),
         auto: env("AUTO_APPROVE").is_some_and(|v| v == "true" || v == "1"),
         catalog: Default::default(),
         fetching: Mutex::new(()),

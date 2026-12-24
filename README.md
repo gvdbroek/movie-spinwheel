@@ -8,7 +8,7 @@ has downloaded can go on the wheel. A second page takes requests for movies (and
 Every push to `main` is tested, built for 64-bit ARM, 32-bit ARM and x86, and published as
 `ghcr.io/gvdbroek/movie-spinwheel:latest`. The Pi only needs `docker-compose.yml` and a `.env`:
 
-    cp .env.example .env      # Radarr address and API key, admin password
+    cp .env.example .env      # Radarr address and API key
     docker compose pull
     docker compose up -d
 
@@ -22,7 +22,15 @@ To build it on the Pi instead, leave `SPINWHEEL_IMAGE` empty and run `docker com
 ## Good to know
 
 - There are no user accounts, so keep it on your home network. Anyone who can open it can edit the
-  list, spin, and make requests. Only approving and declining needs the admin password.
+  list, spin, and make requests. Only the owner can approve and decline.
+- The first browser to open the app becomes the owner, so open it yourself right after installing. The
+  owner can step down on the request page; after that, anyone can press "Become the owner" there.
+- Ownership is a cookie in that one browser. If it is lost (cleared cookies, new phone), open it up again with:
+
+      docker compose stop
+      docker compose run --rm spinwheel reset-owner
+      docker compose up -d
+
 - Requests wait for approval unless `AUTO_APPROVE=true`. Approving starts the download right away;
   for a show that means every season.
 - Nothing runs in the background. The Radarr library is fetched when someone opens the page and is
